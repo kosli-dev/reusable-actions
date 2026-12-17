@@ -34,23 +34,32 @@ runs:
   steps:
     - name: Validate inputs
       shell: bash
+      env:
+        STAGE: ${{ inputs.stage }}
+        STATUS: ${{ inputs.status }}
+        VERSION: ${{ inputs.version }}
       run: |
-        case "${{ inputs.stage }}" in
+        case "$STAGE" in
           start|finish) ;;
           *)
-            echo "Invalid 'stage' input: '${{ inputs.stage }}'. Must be 'start' or 'finish'." >&2
+            echo "Invalid 'stage' input. Must be 'start' or 'finish'." >&2
             exit 1
             ;;
         esac
 
-        if [ "${{ inputs.stage }}" = "finish" ]; then
-          case "${{ inputs.status }}" in
+        if [ "$STAGE" = "finish" ]; then
+          case "$STATUS" in
             success|failure) ;;
             *)
-              echo "Invalid 'status' input: '${{ inputs.status }}'. Must be 'success' or 'failure' when stage=finish." >&2
+              echo "Invalid 'status' input. Must be 'success' or 'failure' when stage=finish." >&2
               exit 1
               ;;
           esac
+        fi
+
+        if [[ ! "$VERSION" =~ ^v?[0-9A-Za-z._-]+$ ]]; then
+          echo "Invalid 'version' input. Use only letters, digits, '.', '_' and '-', e.g. v2.11.40." >&2
+          exit 1
         fi
 
     - name: Checkout (shallow, for git metadata)
@@ -63,13 +72,18 @@ runs:
     - name: Gather metadata
       id: meta
       shell: bash
+      env:
+        REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        RUN_ID: ${{ github.run_id }}
+        VERSION: ${{ inputs.version }}
       run: |
+        subject=$(git log -1 --pretty=%s | jq -R .)
         {
           echo "sha_short=$(git rev-parse --short HEAD)"
-          echo "commit_subject=$(git log -1 --pretty=%s)"
-          echo "repo_url=${{ github.server_url }}/${{ github.repository }}"
-          echo "run_url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          echo "compare_url=${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ inputs.version }}"
+          echo "commit_subject=${subject:1:${#subject}-2}"
+          echo "repo_url=$REPO_URL"
+          echo "run_url=$REPO_URL/actions/runs/$RUN_ID"
+          echo "compare_url=$REPO_URL/releases/tag/$VERSION"
         } >> "$GITHUB_OUTPUT"
 
     # ─── START ───
@@ -109,8 +123,10 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github-token }}
+        REPO: ${{ github.repository }}
+        RUN_ID: ${{ github.run_id }}
       run: |
-        if run_started_at=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}" --jq '.run_started_at' 2>/dev/null); then
+        if run_started_at=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '.run_started_at' 2>/dev/null); then
           :
         else
           echo "::warning title=slack-release-notify::Could not fetch workflow run metadata — duration will show as 'unknown'. Add 'actions: read' to the job's permissions block."
@@ -138,30 +154,37 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github-token }}
+        VERSION: ${{ inputs.version }}
       run: |
-        if gh release view "${{ inputs.version }}" --json url --jq '.url' >/dev/null 2>&1; then
+        if gh release view "$VERSION" --json url --jq '.url' >/dev/null 2>&1; then
           echo "exists=true" >> "$GITHUB_OUTPUT"
         else
           echo "exists=false" >> "$GITHUB_OUTPUT"
-          echo "::warning title=slack-release-notify::Release '${{ inputs.version }}' not found — tag link and 'View release notes' link will be omitted."
+          echo "::warning title=slack-release-notify::Release '$VERSION' not found — tag link and 'View release notes' link will be omitted."
         fi
 
     - name: Build success message pieces
       id: success_pieces
       if: inputs.stage == 'finish' && inputs.status == 'success'
       shell: bash
+      env:
+        RELEASE_EXISTS: ${{ steps.release_check.outputs.exists }}
+        COMPARE_URL: ${{ steps.meta.outputs.compare_url }}
+        RUN_URL: ${{ steps.meta.outputs.run_url }}
+        VERSION: ${{ inputs.version }}
+        ACTOR: ${{ github.actor }}
       run: |
         # Tag field: link to release page only if it exists
-        if [ "${{ steps.release_check.outputs.exists }}" = "true" ]; then
-          tag_field="*Tag*\n<${{ steps.meta.outputs.compare_url }}|${{ inputs.version }}>"
+        if [ "$RELEASE_EXISTS" = "true" ]; then
+          tag_field="*Tag*\n<$COMPARE_URL|$VERSION>"
         else
-          tag_field="*Tag*\n\`${{ inputs.version }}\`"
+          tag_field="*Tag*\n\`$VERSION\`"
         fi
 
         # Footer: append release link only if release exists
-        footer="By <https://github.com/${{ github.actor }}|@${{ github.actor }}> • <${{ steps.meta.outputs.run_url }}|View run logs> 🔍"
-        if [ "${{ steps.release_check.outputs.exists }}" = "true" ]; then
-          footer="$footer • <${{ steps.meta.outputs.compare_url }}|View release notes> 📝"
+        footer="By <https://github.com/$ACTOR|@$ACTOR> • <$RUN_URL|View run logs> 🔍"
+        if [ "$RELEASE_EXISTS" = "true" ]; then
+          footer="$footer • <$COMPARE_URL|View release notes> 📝"
         fi
 
         {
